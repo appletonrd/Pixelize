@@ -1,4 +1,5 @@
 import { cloneGrid, solve, type DotColor, type Grid } from "@/game/logic";
+import { PICTURES } from "@/game/pictures";
 
 const LETTER: Record<string, DotColor | null> = {
   R: "red",
@@ -172,6 +173,11 @@ export type PictureDef = {
 };
 
 export function buildLevel(level: number): LevelData {
+  if (PICTURES.length) {
+    const picture = PICTURES[(Math.max(1, level) - 1) % PICTURES.length];
+    const built = buildPicture(picture);
+    return { level, grid: built.grid, rows: built.rows };
+  }
   const index = (level - 1) % TEMPLATES.length;
   let grid = cloneGrid(TEMPLATES[index]);
   const rings = Math.floor((level - 1) / TEMPLATES.length);

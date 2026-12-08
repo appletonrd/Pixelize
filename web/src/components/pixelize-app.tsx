@@ -17,9 +17,8 @@ import {
   type Face,
   type Leg,
 } from "@/game/drive";
-import { buildLevel, buildPicture, coinsFor, POINTS_PER_LEVEL, PROGRESS_MAX, type WorkerPiece } from "@/game/levels";
+import { buildLevel, coinsFor, POINTS_PER_LEVEL, PROGRESS_MAX, type WorkerPiece } from "@/game/levels";
 import { cloneGrid, colorRemains, colorsOnBoard, hammer, remainingCount, type DotColor, type Grid } from "@/game/logic";
-import { PICTURES } from "@/game/pictures";
 import { grantClear, loadSave, writeSave, type Save, type Settings, type TokenKind } from "@/game/store";
 
 const SWATCH: Record<string, string> = {
@@ -63,7 +62,7 @@ const TOKEN_META: Record<TokenKind, { src: string; name: string; blurb: string }
 };
 
 type Phase = "walk" | "drive" | "wait" | "roll" | "load" | "drop" | "leave";
-type Job = "pick" | "haul" | "home" | "hold";
+type Job = "pick" | "haul" | "home" | "hold" | "lap";
 type Spot = { row: number; col: number; color: DotColor };
 
 type Actor = {
@@ -153,29 +152,6 @@ function startRun(level: number): Run {
   };
 }
 
-function startPicture(id: string): Run {
-  const picture = PICTURES.find((entry) => entry.id === id) ?? PICTURES[0];
-  const built = buildPicture(picture);
-  return {
-    id: `pic-${picture.id}-${Date.now()}`,
-    level: 0,
-    grid: built.grid,
-    rows: built.rows,
-    forks: 5,
-    actors: [],
-    pending: [],
-    flights: [],
-    bumped: [0, 0, 0, 0, 0],
-    note: "",
-    won: false,
-    lost: false,
-    picture: picture.title,
-    pictureId: picture.id,
-    token: null,
-    coinsGain: 0,
-  };
-}
-
 function phaseLimit(actor: Actor): number {
   switch (actor.phase) {
     case "walk":
@@ -230,7 +206,7 @@ function freshActor(piece: WorkerPiece, lane: number, phase: Phase): Actor {
 function withLeg(actor: Actor, legs: Leg[], job: Job, goal: CellNode | null, now: number): Actor {
   const [first, ...rest] = legs;
   if (!first) {
-    const phase: Phase = job === "pick" ? "load" : job === "haul" ? "drop" : job === "hold" ? "wait" : "leave";
+    const phase: Phase = job === "pick" ? "load" : job === "haul" ? "drop" : job === "hold" ? "wait" : job === "lap" ? "roll" : "leave";
     return { ...actor, phase, job, goal, node: goal, legs: [], legMs: 0, phaseStartedAt: now };
   }
   return {
@@ -255,19 +231,57 @@ function reachableSpots(grid: Grid, board: Board, colors: DotColor[], from: Cell
 }
 
 function nearestSpot(grid: Grid, board: Board, spots: Spot[], from: CellNode) {
-  let best: { spot: Spot; node: CellNode; face: Face; path: CellNode[] } | null = null;
-  const rank = (face: Face) => (face === "left" ? 3 : face === "down" ? 2 : face === "up" ? 1 : 0);
-  for (const spot of spots) {
-    if (grid[spot.row]?.[spot.col] !== spot.color) continue;
+  const ranked = spots
+    .filter((spot) => grid[spot.row]?.[spot.col] === spot.color)
+    .sort((a, b) => b.row - a.row || a.col - b.col);
+  for (const spot of ranked) {
     for (const side of approaches(grid, board, spot)) {
       const path = findPath(grid, board, from, side.node);
       if (!path) continue;
-      if (!best || path.length < best.path.length || (path.length === best.path.length && rank(side.face) < rank(best.face))) {
-        best = { spot, node: side.node, face: side.face, path };
-      }
+      return { spot, node: side.node, face: side.face, path };
     }
   }
-  return best;
+  return null;
+}
+
+function perimeter(board: Board): CellNode[] {
+  const cells: CellNode[] = [];
+  for (let c = -1; c <= board.cols; c += 1) cells.push({ r: board.rows, c });
+  for (let r = board.rows - 1; r >= -1; r -= 1) cells.push({ r, c: board.cols });
+  for (let c = board.cols - 1; c >= -1; c -= 1) cells.push({ r: -1, c });
+  for (let r = 0; r < board.rows; r += 1) cells.push({ r, c: -1 });
+  return cells;
+}
+
+function circleLegs(board: Board, grid: Grid, actor: Actor): { legs: Leg[]; goal: CellNode } {
+  const ring = perimeter(board);
+  const from = actor.node ?? bottomNode(board, board.originX + board.rigW / 2);
+  let index = ring.findIndex((cell) => cell.r === from.r && cell.c === from.c);
+  const join = index < 0 ? findPath(grid, board, from, ring[0]) ?? [from, ring[0]] : null;
+  if (index < 0) index = 0;
+  const corners = new Set([`${board.rows},-1`, `${board.rows},${board.cols}`, `-1,${board.cols}`, `-1,-1`]);
+  let goalIndex = (index + 1) % ring.length;
+  for (let step = 1; step <= ring.length; step += 1) {
+    const at = (index + step) % ring.length;
+    const cell = ring[at];
+    if (corners.has(`${cell.r},${cell.c}`)) {
+      goalIndex = at;
+      break;
+    }
+  }
+  const path = join ? join.slice(0, -1) : [ring[index]];
+  let cursor = index;
+  while (cursor !== goalIndex) {
+    cursor = (cursor + 1) % ring.length;
+    path.push(ring[cursor]);
+  }
+  const points = [{ tx: actor.tx, ty: actor.ty }, ...path.map((cell) => nodePose(board, cell))];
+  return { legs: legsAlong(points, actor.face), goal: ring[goalIndex] };
+}
+
+function circle(actor: Actor, board: Board, grid: Grid, now: number): Actor {
+  const lap = circleLegs(board, grid, actor);
+  return withLeg({ ...actor, spots: null, target: null, cargo: null }, lap.legs, "lap", lap.goal, now);
 }
 
 function posePoints(board: Board, path: CellNode[]) {
@@ -331,7 +345,7 @@ function parkHold(actor: Actor, board: Board, grid: Grid, now: number): Actor {
     return withLeg({ ...actor, spots: null, target: null, cargo: null }, homeLegs(board, grid, actor), "home", null, now);
   }
   if (actor.phase === "wait" && actor.tx === 0 && actor.ty === 0) return actor;
-  return withLeg({ ...actor, spots: null, target: null, cargo: null }, homeLegs(board, grid, actor), "hold", null, now);
+  return circle(actor, board, grid, now);
 }
 
 function startPick(actor: Actor, grid: Grid, view: WorldView, cols: number, rows: number, now: number, _onSound: (kind: "hammer" | "miss") => void) {
@@ -426,8 +440,9 @@ function stepWorld(prev: Run, now: number, view: WorldView, onSound: (kind: "ham
         const board = view.board(actor.lane, cols, rows);
         const spot = actor.target;
         if (!board || !spot || grid[spot.row]?.[spot.col] !== spot.color) {
-          const from = arrived.node ?? (board ? bottomNode(board, board.originX + board.rigW / 2) : null);
-          const choice = board && from ? nearestSpot(grid, board, actor.spots ?? [], from) : null;
+          const from = board ? (arrived.node ?? bottomNode(board, board.originX + board.rigW / 2)) : null;
+          const live = board && from ? reachableSpots(grid, board, actor.piece.colors, from) : [];
+          const choice = board && from ? nearestSpot(grid, board, live, from) : null;
           if (choice && board) {
             replace(index, withLeg({ ...arrived, target: choice.spot }, pickupLegs(board, grid, arrived, choice), "pick", choice.node, now));
           } else if (board) {
@@ -463,6 +478,38 @@ function stepWorld(prev: Run, now: number, view: WorldView, onSound: (kind: "ham
         });
         continue;
       }
+      if (actor.job === "lap") {
+        const board = view.board(actor.lane, cols, rows);
+        const from = actor.goal ?? arrived.node;
+        const here = { ...arrived, node: from };
+        if (!board || !from) {
+          replace(index, { ...here, phase: "wait", phaseStartedAt: now });
+          continue;
+        }
+        if (!colorRemains(grid, actor.piece.colors)) {
+          replace(index, withLeg({ ...here, spots: null, target: null, cargo: null }, homeLegs(board, grid, here), "home", null, now));
+          continue;
+        }
+        const live = reachableSpots(grid, board, actor.piece.colors, from);
+        const choice = nearestSpot(grid, board, live, from);
+        if (choice) {
+          replace(index, withLeg({ ...here, spots: live, target: choice.spot }, pickupLegs(board, grid, here, choice), "pick", choice.node, now));
+          continue;
+        }
+        const yieldRoad = actors.some(
+          (other) =>
+            other.id !== actor.id &&
+            !gone.has(other.id) &&
+            other.phase === "wait" &&
+            hammer(grid, other.piece.colors).removed.length > 0,
+        );
+        if (yieldRoad) {
+          replace(index, withLeg({ ...here, spots: null, target: null, cargo: null }, homeLegs(board, grid, here), "hold", null, now));
+          continue;
+        }
+        replace(index, circle(here, board, grid, now));
+        continue;
+      }
       replace(index, { ...arrived, phase: "leave", phaseStartedAt: now, tx: 0, ty: 0, cargo: null });
       continue;
     }
@@ -475,10 +522,10 @@ function stepWorld(prev: Run, now: number, view: WorldView, onSound: (kind: "ham
     if (actor.phase === "drop") {
       const board = view.board(actor.lane, cols, rows);
       const from = actor.node ?? (board ? gateNode(board) : null);
-      const pendingSpots = (actor.spots ?? []).filter((spot) => grid[spot.row]?.[spot.col] === spot.color);
-      const choice = board && from ? nearestSpot(grid, board, pendingSpots, from) : null;
+      const live = board && from ? reachableSpots(grid, board, actor.piece.colors, from) : [];
+      const choice = board && from ? nearestSpot(grid, board, live, from) : null;
       if (board && choice && from) {
-        const nextActor = { ...actor, spots: pendingSpots, cargo: null, node: from, target: choice.spot };
+        const nextActor = { ...actor, spots: live, cargo: null, node: from, target: choice.spot };
         replace(index, withLeg(nextActor, pickupLegs(board, grid, nextActor, choice), "pick", choice.node, now));
       } else if (board) {
         replace(index, parkHold({ ...actor, cargo: null, spots: null, node: from ?? actor.node }, board, grid, now));
@@ -595,21 +642,6 @@ export function PixelizeApp() {
     commit({ ...save, settings: { ...save.settings, ...partial } });
   };
 
-  const openPicture = (id: string) => {
-    if (!save) return;
-    const picture = PICTURES.find((entry) => entry.id === id);
-    if (!picture) return;
-    unlockAudio();
-    sfx.tap(save.settings);
-    setPanel(null);
-    setSplashText(picture.title);
-    setScreen("splash");
-    window.setTimeout(() => {
-      commitRun(() => startPicture(id));
-      setScreen("game");
-    }, 1500);
-  };
-
   const openLevel = () => {
     if (!save) return;
     unlockAudio();
@@ -636,14 +668,14 @@ export function PixelizeApp() {
     claimedWins.add(run.id);
     const current = saveRef.current;
     if (!current) return;
-    const coins = run.pictureId ? coinsFor(Math.max(1, current.level)) : coinsFor(run.level);
-    const { save: next, token } = grantClear(current, coins, run.pictureId ? null : run.level + 1);
+    const coins = coinsFor(run.level);
+    const { save: next, token } = grantClear(current, coins, run.level + 1);
     commit(next);
     sfx.win(next.settings);
     if (token) sfx.token(next.settings);
     commitRun((prev) => {
       if (!prev || prev.won) return prev;
-      return { ...prev, won: true, token, coinsGain: prev.pictureId ? coinsFor(Math.max(1, current.level)) : coinsFor(prev.level) };
+      return { ...prev, won: true, token, coinsGain: coins };
     });
   }, [run, commit, commitRun]);
 
@@ -780,7 +812,6 @@ export function PixelizeApp() {
         <Menu
           save={save}
           onLevel={openLevel}
-          onPicture={openPicture}
           onSettings={() => setPanel("settings")}
           onShop={() => setPanel("shop")}
           onPouch={() => setPanel("pouch")}
@@ -799,7 +830,7 @@ export function PixelizeApp() {
             setScreen("menu");
             setPanel(null);
           }}
-          onRestart={() => commitRun(() => (run.pictureId ? startPicture(run.pictureId) : startRun(run.level)))}
+          onRestart={() => commitRun(() => startRun(run.level))}
           onNext={() => {
             commitRun(() => null);
             setScreen("menu");
@@ -888,14 +919,12 @@ function Splash({ text }: { text: string }) {
 function Menu({
   save,
   onLevel,
-  onPicture,
   onSettings,
   onShop,
   onPouch,
 }: {
   save: Save;
   onLevel: () => void;
-  onPicture: (id: string) => void;
   onSettings: () => void;
   onShop: () => void;
   onPouch: () => void;
@@ -933,17 +962,6 @@ function Menu({
           >
             Level {save.level}
           </button>
-          {PICTURES.map((picture) => (
-            <button
-              key={picture.id}
-              type="button"
-              onClick={() => onPicture(picture.id)}
-              className="rounded-full bg-cream px-6 py-2 text-center shadow-lg"
-            >
-              <span className="block font-display text-2xl text-ink">Masterpiece</span>
-              <span className="block text-sm font-extrabold text-ink-soft">{picture.title}</span>
-            </button>
-          ))}
           <button
             type="button"
             onClick={onPouch}
@@ -1060,7 +1078,7 @@ function GameView({
     };
   };
 
-  const jammed = forkliftsJammed(run, readBoard);
+  const jammed = forkliftsJammed(run);
 
   useEffect(() => {
     if (!jammed) return;
@@ -1174,7 +1192,7 @@ function GameView({
         <button type="button" onClick={onHome} className="rounded-full bg-ink-soft px-3 py-2 text-sm font-extrabold">
           Yard
         </button>
-        <p className="max-w-[12rem] truncate text-center font-display text-xl">{run.picture ?? `Level ${run.level}`}</p>
+        <p className="font-display text-xl">Level {run.level}</p>
         <p className="text-sm font-extrabold">{left} dots</p>
       </header>
       {run.note ? <p className="px-3 pb-1 text-center text-xs font-extrabold text-amber">{run.note}</p> : null}
@@ -1423,21 +1441,24 @@ function WorkerFace({ colors, className = "size-12" }: { colors: DotColor[]; cla
   );
 }
 
-function forkliftsJammed(run: Run, boardFor: (lane: number, cols: number, rows: number) => Board | null) {
+function forkliftsJammed(run: Run) {
   if (run.won || run.pending.length > 0 || remainingCount(run.grid) === 0) return false;
-  if (run.actors.some((actor) => actor.phase !== "wait")) return false;
   const queued = run.rows.some((row) => row.length > 0);
   if (run.actors.length < run.forks && queued) return false;
   if (run.actors.length === 0) return true;
-  const cols = run.grid[0]?.length ?? 1;
-  const rows = run.grid.length;
-  for (const actor of run.actors) {
-    const board = boardFor(actor.lane, cols, rows);
-    if (!board) return false;
-    const from = actor.node ?? bottomNode(board, board.originX + board.rigW / 2);
-    if (reachableSpots(run.grid, board, actor.piece.colors, from).length > 0) return false;
-  }
-  return true;
+  const stillWorking = run.actors.some(
+    (actor) =>
+      actor.cargo != null ||
+      actor.phase === "walk" ||
+      actor.phase === "drive" ||
+      actor.phase === "load" ||
+      actor.phase === "drop" ||
+      actor.job === "pick" ||
+      actor.job === "haul" ||
+      actor.job === "home",
+  );
+  if (stillWorking) return false;
+  return run.actors.every((actor) => hammer(run.grid, actor.piece.colors).removed.length === 0);
 }
 
 function Sheet({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {

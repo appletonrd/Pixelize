@@ -1,10 +1,11 @@
-"""Turn every picture in public/pictures into a 32-color dot board.
+"""Turn every picture in public/pictures into a level board.
 
-Drop jpg or png files in public/pictures, then run:
+Drop a modest jpg or png in public/pictures (about 600px on the long side
+works best), then run:
 
     npm run pictures
 
-The game reads src/game/pictures.ts.
+The game reads src/game/pictures.ts. Each file is one level, in filename order.
 """
 
 import json
@@ -18,12 +19,13 @@ SOURCE = ROOT / "public" / "pictures"
 OUTPUT = ROOT / "src" / "game" / "pictures.ts"
 LONG_SIDE = 26
 COLORS = 32
+MAX_SOURCE = 800
 
 
 def title_from(path: Path) -> str:
     stem = re.sub(r"[-_]+", " ", path.stem)
     stem = re.sub(r"\s+", " ", stem).strip()
-    return stem.title() or "Masterpiece"
+    return stem.title() or "Level"
 
 
 def target_size(width: int, height: int) -> tuple[int, int]:
@@ -38,6 +40,8 @@ def target_size(width: int, height: int) -> tuple[int, int]:
 
 def pixelize(path: Path) -> dict:
     image = Image.open(path).convert("RGB")
+    if max(image.size) > MAX_SOURCE:
+        image.thumbnail((MAX_SOURCE, MAX_SOURCE), Image.Resampling.BOX)
     cols, rows = target_size(image.width, image.height)
     small = image.resize((cols, rows), Image.Resampling.BOX)
     quantized = small.quantize(colors=COLORS, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)

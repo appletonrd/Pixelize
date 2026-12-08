@@ -32,11 +32,11 @@ export type Board = {
   gateH: number;
 };
 
-const STEP = [
-  [1, 0],
-  [-1, 0],
-  [0, 1],
-  [0, -1],
+const DIRS = [
+  { dr: 0, dc: 1 },
+  { dr: 0, dc: -1 },
+  { dr: 1, dc: 0 },
+  { dr: -1, dc: 0 },
 ] as const;
 
 export function rigSize(cellW: number, cellH: number, road = Number.POSITIVE_INFINITY) {
@@ -136,41 +136,55 @@ export function approaches(grid: Grid, board: Board, dot: { row: number; col: nu
   const options: { node: CellNode; face: Face }[] = [
     { node: { r: dot.row, c: dot.col - 1 }, face: "right" },
     { node: { r: dot.row + 1, c: dot.col }, face: "up" },
-    { node: { r: dot.row - 1, c: dot.col }, face: "down" },
     { node: { r: dot.row, c: dot.col + 1 }, face: "left" },
+    { node: { r: dot.row - 1, c: dot.col }, face: "down" },
   ];
   return options.filter((option) => walkable(grid, board, option.node.r, option.node.c));
-}
-
-function idOf(node: CellNode) {
-  return `${node.r},${node.c}`;
 }
 
 export function findPath(grid: Grid, board: Board, from: CellNode, to: CellNode): CellNode[] | null {
   if (!walkable(grid, board, from.r, from.c) || !walkable(grid, board, to.r, to.c)) return null;
   if (from.r === to.r && from.c === to.c) return [from];
-  const queue: CellNode[] = [from];
+  const turnCost = 4;
+  const key = (r: number, c: number, dir: number) => `${r},${c},${dir}`;
+  const best = new Map<string, number>();
   const prev = new Map<string, string | null>();
-  prev.set(idOf(from), null);
-  for (let index = 0; index < queue.length; index += 1) {
-    const current = queue[index];
-    for (const [dr, dc] of STEP) {
-      const next = { r: current.r + dr, c: current.c + dc };
-      const id = idOf(next);
-      if (prev.has(id) || !walkable(grid, board, next.r, next.c)) continue;
-      prev.set(id, idOf(current));
-      if (next.r === to.r && next.c === to.c) {
-        const path = [next];
-        let cursor: string | null = idOf(current);
-        while (cursor) {
-          const [r, c] = cursor.split(",").map(Number);
-          path.push({ r, c });
-          cursor = prev.get(cursor) ?? null;
-        }
-        path.reverse();
-        return path;
+  const queue: { r: number; c: number; dir: number; cost: number }[] = [];
+  const startKey = key(from.r, from.c, -1);
+  best.set(startKey, 0);
+  prev.set(startKey, null);
+  queue.push({ r: from.r, c: from.c, dir: -1, cost: 0 });
+  while (queue.length) {
+    queue.sort((a, b) => a.cost - b.cost);
+    const current = queue.shift();
+    if (!current) break;
+    const currentKey = key(current.r, current.c, current.dir);
+    if ((best.get(currentKey) ?? Number.POSITIVE_INFINITY) !== current.cost) continue;
+    if (current.dir !== -1 && current.r === to.r && current.c === to.c) {
+      const path: CellNode[] = [];
+      let cursor: string | null = currentKey;
+      const seen = new Set<string>();
+      while (cursor && !seen.has(cursor)) {
+        seen.add(cursor);
+        const [r, c] = cursor.split(",").map(Number);
+        const last = path[path.length - 1];
+        if (!last || last.r !== r || last.c !== c) path.push({ r, c });
+        cursor = prev.get(cursor) ?? null;
       }
-      queue.push(next);
+      path.reverse();
+      return path;
+    }
+    for (let dir = 0; dir < DIRS.length; dir += 1) {
+      const step = DIRS[dir];
+      const next = { r: current.r + step.dr, c: current.c + step.dc };
+      if (!walkable(grid, board, next.r, next.c)) continue;
+      const turned = current.dir !== -1 && current.dir !== dir ? turnCost : 0;
+      const cost = current.cost + 1 + turned;
+      const nextKey = key(next.r, next.c, dir);
+      if (cost >= (best.get(nextKey) ?? Number.POSITIVE_INFINITY)) continue;
+      best.set(nextKey, cost);
+      prev.set(nextKey, currentKey);
+      queue.push({ r: next.r, c: next.c, dir, cost });
     }
   }
   return null;
